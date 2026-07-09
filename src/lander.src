@@ -1,0 +1,208 @@
+// machin-lander — src/lander.src
+// A 2D thrust-vectoring lunar lander: pure-MFL, headless, deterministic. A
+// tinybrain net learns to descend and touch down softly, upright, on a pad.
+// Analytic rigid-body physics (position, velocity, tilt, angular velocity,
+// fuel) so evolution can run thousands of episodes per second. The raylib +
+// wasm demos reuse this module unchanged. Composes with ml/vendor/tinybrain.
+
+type Lander struct {
+	px float
+	py float
+	vx float
+	vy float
+	ang float
+	av float
+	fuel float
+	alive int
+}
+
+// ── constants ──
+func l_g() (v) { v = 2.4 }             // gravity (m/s^2, downward)
+func l_dt() (v) { v = 0.033333333 }    // 30 Hz
+func l_thrust() (v) { v = 5.2 }        // max main-engine accel (hover throttle ~ g/thrust = 0.46)
+func l_torque() (v) { v = 6.0 }        // max angular accel from the rotation control
+func l_angdamp() (v) { v = 0.985 }     // RCS-like angular damping per step
+func l_burn() (v) { v = 0.11 }         // fuel fraction burned per second at full throttle
+func l_starty() (v) { v = 12.0 }       // spawn altitude
+func l_padx() (v) { v = 0.0 }          // pad centre x
+func l_padw() (v) { v = 1.1 }          // pad half-width
+func l_xbound() (v) { v = 16.0 }       // fly past this in x -> lost
+func l_ybound() (v) { v = 20.0 }       // fly above this -> lost
+
+// soft-landing thresholds (touchdown must beat all three)
+func l_vsafe() (v) { v = 1.8 }         // max touchdown speed (m/s)
+func l_angsafe() (v) { v = 0.35 }      // max tilt (rad, ~20 deg)
+
+func lc(v, lo, hi) (o) { o = v  if o < lo { o = lo }  if o > hi { o = hi } }
+func labs(v) (o) { o = v  if v < 0.0 { o = 0.0 - v } }
+func lcos(a) (c) { c = sin(a + pi() / 2.0) }
+
+// spawn with a small deterministic perturbation from `seed` (pure hash, so the
+// fitness stays parallel-safe — no PRNG globals)
+func l_noise(seed, i) (v) {
+	x := sin(float(seed) * 12.9898 + float(i) * 78.233) * 43758.5453
+	v = (x - floor(x)) * 2.0 - 1.0
+}
+
+func lander_spawn(seed) (s) {
+	s = Lander{px: 2.5 * l_noise(seed, 1), py: l_starty(), vx: 1.2 * l_noise(seed, 2), vy: -0.5 + 0.3 * l_noise(seed, 3), ang: 0.15 * l_noise(seed, 4), av: 0.0, fuel: 1.0, alive: 1}
+}
+
+// net inputs (7), all roughly [-1,1]
+func lander_inputs(s) (x) {
+	x = []float{}
+	x = append(x, (s.px - l_padx()) / 6.0)
+	x = append(x, s.py / l_starty() - 0.5)
+	x = append(x, s.vx / 4.0)
+	x = append(x, s.vy / 4.0)
+	x = append(x, s.ang / 0.6)
+	x = append(x, s.av / 4.0)
+	x = append(x, s.fuel - 0.5)
+}
+
+// one tick: throttle in [0,1] (main engine along the body up-axis), rot in
+// [-1,1] (rotation control). Returns the advanced state; sets alive=0 on
+// touchdown / loss and records the terminal condition in alive:
+//   1 = flying, 0 = touched ground (evaluate landing), -1 = lost (out of bounds)
+func lander_step(s, throttle, rot) (s2) {
+	s2 = s
+	if s.alive != 1 {
+		return
+	}
+	throttle = lc(throttle, 0.0, 1.0)
+	rot = lc(rot, -1.0, 1.0)
+	if s2.fuel <= 0.0 {
+		throttle = 0.0
+		s2.fuel = 0.0
+	}
+	dt := l_dt()
+	// rotation (torque-limited, lightly damped)
+	s2.av = (s2.av + rot * l_torque() * dt) * l_angdamp()
+	s2.ang = s2.ang + s2.av * dt
+	// main engine accelerates the COM along body-up = (-sin ang, cos ang)
+	ax := 0.0 - sin(s2.ang) * l_thrust() * throttle
+	ay := lcos(s2.ang) * l_thrust() * throttle - l_g()
+	s2.vx = s2.vx + ax * dt
+	s2.vy = s2.vy + ay * dt
+	s2.px = s2.px + s2.vx * dt
+	s2.py = s2.py + s2.vy * dt
+	s2.fuel = s2.fuel - l_burn() * throttle * dt
+	if s2.fuel < 0.0 {
+		s2.fuel = 0.0
+	}
+	// bounds
+	if labs(s2.px) > l_xbound() || s2.py > l_ybound() {
+		s2.alive = -1
+		return
+	}
+	// touchdown
+	if s2.py <= 0.0 {
+		s2.py = 0.0
+		s2.alive = 0
+	}
+}
+
+type LandEp struct {
+	landed int
+	lost int
+	onpad int
+	soft int
+	dist float
+	speed float
+	tilt float
+	fuel float
+	ticks int
+}
+
+// run one episode under net n; maxTicks caps the flight
+func lander_episode(n, seed, maxTicks) (ep) {
+	ep = LandEp{landed: 0, lost: 0, onpad: 0, soft: 0, dist: 0.0, speed: 0.0, tilt: 0.0, fuel: 0.0, ticks: 0}
+	s := lander_spawn(seed)
+	t := 0
+	while t < maxTicks {
+		out := net_forward(n, lander_inputs(s))
+		s = lander_step(s, (out[0] + 1.0) / 2.0, out[1])
+		t = t + 1
+		if s.alive != 1 {
+			break
+		}
+	}
+	ep.ticks = t
+	ep.dist = labs(s.px - l_padx())
+	ep.speed = sqrt(s.vx * s.vx + s.vy * s.vy)
+	ep.tilt = labs(s.ang)
+	ep.fuel = s.fuel
+	if s.alive == 0 {
+		ep.landed = 1
+		if ep.dist < l_padw() {
+			ep.onpad = 1
+		}
+		if ep.speed < l_vsafe() && ep.tilt < l_angsafe() && ep.onpad == 1 {
+			ep.soft = 1
+		}
+	}
+	if s.alive == -1 {
+		ep.lost = 1
+	}
+}
+
+// dense shaped score for a finished episode: reward proximity + gentleness +
+// uprightness at the end (so hovering toward the pad already scores), plus a
+// big smooth bonus for an actual soft landing, plus fuel efficiency once
+// landed. Continuous everywhere (no cliffs — the walker taught that lesson).
+func land_score(ep) (f) {
+	qd := lc(1.0 - ep.dist / 3.0, 0.0, 1.0)
+	qv := lc(1.0 - ep.speed / 3.5, 0.0, 1.0)
+	qt := lc(1.0 - ep.tilt / 0.6, 0.0, 1.0)
+	f = 25.0 * qd + 15.0 * qv + 10.0 * qt
+	if ep.landed == 1 {
+		q := qd * qv * qt
+		f = f + 80.0 * q + 30.0 * ep.fuel * q
+	}
+	if ep.lost == 1 {
+		f = f - 20.0
+	}
+}
+
+func lander_fitness_seed(n, seed, maxTicks) (f) {
+	f = land_score(lander_episode(n, seed, maxTicks))
+}
+
+// robust fitness: worst of 3 fresh spawns (a lander must handle varied starts,
+// not one lucky trajectory)
+func lander_fitness(n, maxTicks) (f) {
+	f = lander_fitness_seed(n, 101, maxTicks)
+	s2 := lander_fitness_seed(n, 202, maxTicks)
+	if s2 < f {
+		f = s2
+	}
+	s3 := lander_fitness_seed(n, 303, maxTicks)
+	if s3 < f {
+		f = s3
+	}
+}
+
+// evaluation: soft-landing rate over a set of unseen seeds
+func lander_eval(n, baseSeed, count, maxTicks) (softRate, landRate, meanFuel) {
+	soft := 0
+	land := 0
+	fsum := 0.0
+	i := 0
+	while i < count {
+		ep := lander_episode(n, baseSeed + i * 7, maxTicks)
+		if ep.soft == 1 {
+			soft = soft + 1
+			fsum = fsum + ep.fuel
+		}
+		if ep.landed == 1 {
+			land = land + 1
+		}
+		i = i + 1
+	}
+	softRate = float(soft) / float(count)
+	landRate = float(land) / float(count)
+	meanFuel = 0.0
+	if soft > 0 {
+		meanFuel = fsum / float(soft)
+	}
+}

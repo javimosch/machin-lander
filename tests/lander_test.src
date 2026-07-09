@@ -1,0 +1,91 @@
+// machin-lander test suite — run with:
+// machin test src/lander.src ml/vendor/tinybrain.src ml/vendor/evolve.src tests/lander_test.src
+
+func approx(a, b, eps) (ok) {
+	ok = labs(a - b) < eps
+}
+
+func test_physics() {
+	// free fall accelerates at exactly g*dt
+	s := Lander{px: 0.0, py: 10.0, vx: 0.0, vy: 0.0, ang: 0.0, av: 0.0, fuel: 1.0, alive: 1}
+	s = lander_step(s, 0.0, 0.0)
+	assert(approx(s.vy, 0.0 - l_g() * l_dt(), 0.0001), "free fall vy = -g*dt (got " + str(s.vy) + ")")
+
+	// hover throttle holds altitude
+	h := Lander{px: 0.0, py: 10.0, vx: 0.0, vy: 0.0, ang: 0.0, av: 0.0, fuel: 1.0, alive: 1}
+	hover := l_g() / l_thrust()
+	t := 0
+	while t < 60 {
+		h = lander_step(h, hover, 0.0)
+		t = t + 1
+	}
+	assert(approx(h.py, 10.0, 0.01), "hover throttle holds altitude (py " + str(h.py) + ")")
+	assert(h.fuel < 1.0 && h.fuel > 0.85, "hover burns some fuel (fuel " + str(h.fuel) + ")")
+
+	// a right tilt + thrust pushes the lander in -x (body-up leans left of vertical)
+	r := Lander{px: 0.0, py: 12.0, vx: 0.0, vy: 0.0, ang: 0.4, av: 0.0, fuel: 1.0, alive: 1}
+	t = 0
+	while t < 20 {
+		r = lander_step(r, 1.0, 0.0)
+		t = t + 1
+	}
+	assert(r.px < 0.0, "tilt +ang thrust moves -x (px " + str(r.px) + ")")
+}
+
+func test_terminal_conditions() {
+	// flies off the side -> lost
+	s := Lander{px: 15.5, py: 10.0, vx: 5.0, vy: 0.0, ang: 0.0, av: 0.0, fuel: 1.0, alive: 1}
+	i := 0
+	while i < 20 && s.alive == 1 {
+		s = lander_step(s, 0.0, 0.0)
+		i = i + 1
+	}
+	assert(s.alive == -1, "out-of-bounds x is lost (alive " + str(s.alive) + ")")
+
+	// falls to the ground -> landed (alive 0), py clamps to 0
+	g := Lander{px: 0.0, py: 0.3, vx: 0.0, vy: 0.0, ang: 0.0, av: 0.0, fuel: 1.0, alive: 1}
+	i = 0
+	while i < 40 && g.alive == 1 {
+		g = lander_step(g, 0.0, 0.0)
+		i = i + 1
+	}
+	assert(g.alive == 0, "reaching ground is landed (alive " + str(g.alive) + ")")
+	assert(g.py >= -0.001, "does not sink below ground (py " + str(g.py) + ")")
+}
+
+func test_fitness_ordering() {
+	// a soft on-pad landing must score higher than a crash far away.
+	// hand-build two outcomes via crafted spawns + open-loop control.
+	softNet := net_new([]int{7, 10, 2}, []string{"tanh", "tanh"}, 1)
+	// (we can't hand-set a policy easily; instead compare two EPISODES directly)
+	soft := LandEp{landed: 1, lost: 0, onpad: 1, soft: 1, dist: 0.3, speed: 0.8, tilt: 0.1, fuel: 0.5, ticks: 300}
+	crash := LandEp{landed: 1, lost: 0, onpad: 0, soft: 0, dist: 4.0, speed: 3.0, tilt: 0.5, fuel: 0.0, ticks: 200}
+	assert(land_score(soft) > land_score(crash), "soft-on-pad scores > far crash")
+	assert(land_score(soft) > 90.0, "soft landing is a high score (" + str(land_score(soft)) + ")")
+}
+
+// the capability gate: evolution learns to land softly on unseen seeds
+func test_evolve_lands() {
+	n := net_new([]int{7, 10, 2}, []string{"tanh", "tanh"}, 42)
+	fit := func(nn) {
+		return lander_fitness(nn, 600)
+	}
+	cfg := evolve_cfg_default()
+	cfg.pop = 80
+	cfg.generations = 200
+	cfg.target_fitness = 118.0
+	res, champ := evolve_run(n, fit, cfg)
+	sr, lr, mf := lander_eval(champ, 5000, 40, 600)
+	assert(sr > 0.9, "soft-lands >90% of 40 unseen seeds (got " + str(sr) + ")")
+	assert(lr > 0.95, "reaches the ground on >95% (got " + str(lr) + ")")
+	assert(mf > 0.1, "lands with fuel to spare (mean " + str(mf) + ")")
+	assert_eq_str(champ.meta.trained_by, "evolve", "champion stamped")
+}
+
+func main() {
+	test_physics()
+	test_terminal_conditions()
+	test_fitness_ordering()
+	test_evolve_lands()
+	test_summary()
+}

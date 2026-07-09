@@ -1,0 +1,28 @@
+// examples/train.src — evolve a lander and save the artifact.
+// Run: machin encode src/lander.src ml/vendor/tinybrain.src ml/vendor/evolve.src examples/train.src > /tmp/lt.mfl && machin run /tmp/lt.mfl
+// Outputs ml/models/lander.json + ml/models/train.jsonl
+
+func main() {
+	maxTicks := 600
+	n := net_new([]int{7, 10, 2}, []string{"tanh", "tanh"}, 42)
+	fit := func(nn) {
+		return lander_fitness(nn, maxTicks)
+	}
+	cfg := evolve_cfg_default()
+	cfg.pop = 80
+	cfg.generations = 300
+	cfg.warm_start = true
+	cfg.es_sigma = 0.3
+	cfg.es_lr = 0.05
+	cfg.target_fitness = 120.0
+	cfg.log_path = "ml/models/train.jsonl"
+	cfg.print_every = 25
+	mkdir("ml/models")
+	t0 := now_ms()
+	res, champ := es_run(n, fit, cfg)
+	ms := now_ms() - t0
+	net_save(champ, "ml/models/lander.json")
+	// held-out evaluation on seeds never used in training
+	sr, lr, mf := lander_eval(champ, 5000, 100, maxTicks)
+	println("{\"trainer\":\"es\",\"artifact\":\"ml/models/lander.json\",\"train_ms\":" + str(ms) + ",\"generations\":" + str(res.generations) + ",\"best_fitness\":" + tb_fmt(res.best_fitness) + ",\"heldout_100\":{\"soft_land_rate\":" + tb_fmt(sr) + ",\"land_rate\":" + tb_fmt(lr) + ",\"mean_fuel_left\":" + tb_fmt(mf) + "}}")
+}
