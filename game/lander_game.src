@@ -1,0 +1,183 @@
+// machin-lander — game/lander_game.src
+// The raylib view: a fleet of learned landers (champion + genome mutants)
+// descending onto the pad, exhaust plumes scaled by throttle, crash/respawn,
+// a live soft-landing tally. The physics is src/lander.src, unchanged — this
+// layer only draws it. Build: ./build.sh   Run from the repo root: ./lander-game
+
+extern "raylib" {
+	header "raylib.h"
+	link "raylib" link "GL" link "m" link "pthread" link "dl" link "rt" link "X11"
+	cstruct Color { r u8 g u8 b u8 a u8 }
+	cstruct Vector2 { x f32 y f32 }
+	fn InitWindow(i32, i32, string)
+	fn SetTargetFPS(i32)
+	fn WindowShouldClose() bool
+	fn BeginDrawing()
+	fn EndDrawing()
+	fn ClearBackground(Color)
+	fn CloseWindow()
+	fn DrawCircle(i32, i32, f32, Color)
+	fn DrawCircleV(Vector2, f32, Color)
+	fn DrawLineEx(Vector2, Vector2, f32, Color)
+	fn DrawTriangle(Vector2, Vector2, Vector2, Color)
+	fn DrawRectangle(i32, i32, i32, i32, Color)
+	fn DrawText(string, i32, i32, i32, Color)
+	fn TakeScreenshot(string)
+}
+
+func sx(wx) (v) { v = 500.0 + wx * 30.0 }
+func sy(wy) (v) { v = 680.0 - wy * 30.0 }
+func v2(x, y) (p) { p = Vector2{x, y} }
+func lcos2(a) (c) { c = sin(a + pi() / 2.0) }
+
+func fmt2(v) (s) {
+	neg := false
+	if v < 0.0 {
+		neg = true
+		v = 0.0 - v
+	}
+	w := int(floor(v * 100.0 + 0.5))
+	frac := str(w % 100)
+	if len(frac) == 1 {
+		frac = "0" + frac
+	}
+	s = str(w / 100) + "." + frac
+	if neg {
+		s = "-" + s
+	}
+}
+
+// draw one lander at its state, with plume scaled by throttle
+func draw_lander(s, throttle, body) {
+	cx := sx(s.px)
+	cy := sy(s.py)
+	// body-up direction in screen space (world up = (-sin,cos); screen y flips)
+	ux := 0.0 - sin(s.ang)
+	uy := 0.0 - lcos2(s.ang)
+	// perpendicular (for legs / width)
+	rx := lcos2(s.ang)
+	ry := 0.0 - sin(s.ang)
+	// exhaust plume (opposite body-up), length ~ throttle
+	if throttle > 0.05 && s.alive == 1 {
+		pl := throttle * 26.0
+		bx := cx - ux * 9.0
+		by := cy - uy * 9.0
+		flame := Color{255, 180, 60, 235}
+		DrawTriangle(v2(bx + rx * 5.0, by + ry * 5.0), v2(bx - rx * 5.0, by - ry * 5.0), v2(bx - ux * pl, by - uy * pl), flame)
+	}
+	// legs
+	leg := Color{150, 150, 160, 255}
+	DrawLineEx(v2(cx + rx * 6.0, cy + ry * 6.0), v2(cx + rx * 11.0 - ux * 9.0, cy + ry * 11.0 - uy * 9.0), 2.0, leg)
+	DrawLineEx(v2(cx - rx * 6.0, cy - ry * 6.0), v2(cx - rx * 11.0 - ux * 9.0, cy - ry * 11.0 - uy * 9.0), 2.0, leg)
+	// body + up marker
+	DrawCircleV(v2(cx, cy), 9.0, body)
+	DrawLineEx(v2(cx, cy), v2(cx + ux * 12.0, cy + uy * 12.0), 2.5, Color{240, 240, 245, 255})
+}
+
+func main() {
+	src := read_file("ml/models/lander.json")
+	if len(src) == 0 {
+		println("ml/models/lander.json missing — run examples/train.src first")
+		exit(1)
+	}
+	champ := net_load("ml/models/lander.json")
+	tb_seed(7)
+	nets := []Net{}
+	nets = append(nets, champ)
+	g := net_get_genome(champ)
+	k := 0
+	while k < 4 {
+		m := net_new(champ.topology, champ.activations, 100 + k)
+		net_set_genome(m, tb_genome_child(g, g, 0.22, 0.3))
+		nets = append(nets, m)
+		k = k + 1
+	}
+	states := []Lander{}
+	thr := []float{}
+	seeds := []int{}
+	soft := []int{}
+	crash := []int{}
+	settle := []int{}
+	i := 0
+	while i < 5 {
+		states = append(states, lander_spawn(9000 + i * 13))
+		thr = append(thr, 0.0)
+		seeds = append(seeds, 9000 + i * 13)
+		soft = append(soft, 0)
+		crash = append(crash, 0)
+		settle = append(settle, 0)
+		i = i + 1
+	}
+	bodies := []Color{}
+	bodies = append(bodies, Color{90, 220, 130, 255})
+	bodies = append(bodies, Color{230, 130, 90, 255})
+	bodies = append(bodies, Color{110, 160, 235, 255})
+	bodies = append(bodies, Color{235, 200, 90, 255})
+	bodies = append(bodies, Color{200, 110, 220, 255})
+
+	InitWindow(1000, 720, "machin-lander - a tinybrain net learned to land")
+	SetTargetFPS(60)
+	hud := Color{235, 235, 235, 255}
+	dim := Color{165, 165, 175, 255}
+	frame := 0
+	for WindowShouldClose() == false {
+		// one sim tick per lander
+		i = 0
+		while i < 5 {
+			if states[i].alive == 1 {
+				out := net_forward(nets[i], lander_inputs(states[i]))
+				th := (out[0] + 1.0) / 2.0
+				thr[i] = th
+				states[i] = lander_step(states[i], th, out[1])
+				if states[i].alive != 1 {
+					thr[i] = 0.0
+				}
+			} else {
+				thr[i] = 0.0
+				if settle[i] == 0 {
+					// tally once, the moment it comes to rest
+					sp := sqrt(states[i].vx * states[i].vx + states[i].vy * states[i].vy)
+					d := labs(states[i].px - l_padx())
+					if states[i].alive == 0 && d < l_padw() && sp < l_vsafe() && labs(states[i].ang) < l_angsafe() {
+						soft[i] = soft[i] + 1
+					} else {
+						crash[i] = crash[i] + 1
+					}
+				}
+				settle[i] = settle[i] + 1
+				if settle[i] > 55 {
+					seeds[i] = seeds[i] + 101
+					states[i] = lander_spawn(seeds[i])
+					settle[i] = 0
+				}
+			}
+			i = i + 1
+		}
+		BeginDrawing()
+		ClearBackground(Color{14, 16, 24, 255})
+		// ground + pad
+		DrawRectangle(0, int(sy(0.0)), 1000, 720, Color{30, 34, 44, 255})
+		DrawRectangle(int(sx(l_padx() - l_padw())), int(sy(0.0)) - 4, int(l_padw() * 2.0 * 30.0), 6, Color{90, 220, 130, 255})
+		DrawText("PAD", int(sx(l_padx())) - 16, int(sy(0.0)) + 8, 16, Color{90, 220, 130, 255})
+		// landers (champion last, on top)
+		i = 4
+		while i >= 0 {
+			draw_lander(states[i], thr[i], bodies[i])
+			i = i - 1
+		}
+		DrawText("machin-lander: a tinybrain net flies the descent (throttle + gimbal), pure MFL", 18, 14, 18, hud)
+		c := states[0]
+		DrawText("champion   alt " + fmt2(c.py) + "   vy " + fmt2(c.vy) + "   fuel " + fmt2(c.fuel) + "   soft " + str(soft[0]), 18, 42, 20, Color{90, 220, 130, 255})
+		i = 1
+		while i < 5 {
+			DrawText("mutant " + str(i) + "   soft " + str(soft[i]) + "   crash " + str(crash[i]), 18, 44 + i * 22, 16, dim)
+			i = i + 1
+		}
+		EndDrawing()
+		frame = frame + 1
+		if frame == 200 || frame == 600 {
+			TakeScreenshot("lander_shot_" + str(frame) + ".png")
+		}
+	}
+	CloseWindow()
+}
