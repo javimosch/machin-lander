@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>machin-lander — a tiny neural net learned to land</title>
+<style>
+  body { margin: 0; background: #0e1018; color: #eaeaea; font: 15px/1.5 system-ui, sans-serif;
+         display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 24px 12px; }
+  h1 { font-size: 20px; margin: 0; }
+  p { max-width: 720px; margin: 0; color: #b9bec7; text-align: center; }
+  a { color: #7dc4ff; }
+  canvas { max-width: 100%; height: auto; border-radius: 8px; background: #0e1018; }
+  #status { color: #8b93a1; font-size: 13px; }
+</style>
+</head>
+<body>
+<h1>machin-lander</h1>
+<p>A <a href="https://github.com/javimosch/tinybrain">tinybrain</a> neural network (7 sensors → 10 → 2,
+one small JSON artifact) — evolved by neuroevolution in pure
+<a href="https://github.com/javimosch/machin">machin</a> (MFL) — flies a thrust-vectoring lander down and
+sets it on the pad: soft, upright, fuel to spare. Green is the champion; the others are genome mutants.
+No JS physics — the analytic sim below is the one it trained on, compiled to WebAssembly.</p>
+<canvas id="cv" width="1000" height="720"></canvas>
+<div id="status">loading…</div>
+<script type="module">
+const status = (m) => document.getElementById('status').textContent = m;
+const cv = document.getElementById('cv'), cx = cv.getContext('2d');
+const COLORS = ['#5adc82', '#e6825a', '#6ea0eb', '#ebc85a', '#c86edc'];
+const sx = (wx) => 500 + wx * 30, sy = (wy) => 680 - wy * 30;
+
+try {
+  const stub = new Proxy({}, { get: () => () => 0 });
+  const [wasmResp, artifact] = await Promise.all([
+    fetch('lander.wasm'), (await fetch('lander.json')).text()
+  ]);
+  const { instance } = await WebAssembly.instantiate(await wasmResp.arrayBuffer(),
+    { wasi_snapshot_preview1: stub, env: stub });
+  const ex = instance.exports;
+  ex._initialize?.();
+  const bytes = new TextEncoder().encode(artifact);
+  const p = ex.buf(BigInt(bytes.length));
+  new Uint8Array(ex.memory.buffer).set(bytes, Number(p));
+  if (ex.boot(p) !== 1n) throw new Error('artifact rejected by boot()');
+
+  const PADX = ex.w_padx(), PADW = ex.w_padw();
+
+  function lander(i) {
+    const px = ex.lx(BigInt(i)), py = ex.ly(BigInt(i)), ang = ex.lang(BigInt(i)), th = ex.lthr(BigInt(i));
+    const alive = ex.lalive(BigInt(i));
+    const X = sx(px), Y = sy(py);
+    const ux = -Math.sin(ang), uy = -Math.cos(ang);   // body-up in screen space
+    const rx = Math.cos(ang), ry = -Math.sin(ang);
+    // plume
+    if (th > 0.05 && alive === 1n) {
+      const pl = th * 26;
+      const bx = X - ux*9, by = Y - uy*9;
+      cx.fillStyle = 'rgba(255,180,60,0.9)';
+      cx.beginPath();
+      cx.moveTo(bx + rx*5, by + ry*5); cx.lineTo(bx - rx*5, by - ry*5); cx.lineTo(bx - ux*pl, by - uy*pl);
+      cx.closePath(); cx.fill();
+    }
+    // legs
+    cx.strokeStyle = '#9698a0'; cx.lineWidth = 2;
+    cx.beginPath(); cx.moveTo(X+rx*6, Y+ry*6); cx.lineTo(X+rx*11-ux*9, Y+ry*11-uy*9); cx.stroke();
+    cx.beginPath(); cx.moveTo(X-rx*6, Y-ry*6); cx.lineTo(X-rx*11-ux*9, Y-ry*11-uy*9); cx.stroke();
+    // body + up marker
+    cx.fillStyle = COLORS[i]; cx.beginPath(); cx.arc(X, Y, 9, 0, 7); cx.fill();
+    cx.strokeStyle = '#f0f0f5'; cx.lineWidth = 2.5;
+    cx.beginPath(); cx.moveTo(X, Y); cx.lineTo(X+ux*12, Y+uy*12); cx.stroke();
+  }
+
+  function draw() {
+    cx.fillStyle = '#0e1018'; cx.fillRect(0, 0, 1000, 720);
+    // ground + pad
+    cx.fillStyle = '#22262e'; cx.fillRect(0, sy(0), 1000, 720);
+    cx.fillStyle = '#5adc82'; cx.fillRect(sx(PADX - PADW), sy(0) - 4, PADW*2*30, 6);
+    cx.fillStyle = '#5adc82'; cx.font = '14px system-ui'; cx.fillText('PAD', sx(PADX) - 13, sy(0) + 20);
+    for (let i = 4; i >= 0; i--) lander(i);
+    // HUD
+    cx.fillStyle = '#5adc82'; cx.font = '20px system-ui';
+    cx.fillText(`champion  alt ${ex.ly(0n).toFixed(2)}  vy ${ex.lvy(0n).toFixed(2)}  fuel ${ex.lfuel(0n).toFixed(2)}  soft ${ex.lsoft(0n)}`, 20, 32);
+    cx.fillStyle = '#aab'; cx.font = '14px system-ui';
+    for (let i = 1; i < 5; i++)
+      cx.fillText(`mutant ${i}  soft ${ex.lsoft(BigInt(i))}  crash ${ex.lcrash(BigInt(i))}`, 20, 30 + i*20);
+  }
+
+  let last = performance.now(), acc = 0;
+  function frame(now) {
+    acc = Math.min(acc + (now - last), 200); last = now;
+    while (acc >= 1000/30) { ex.tick(); acc -= 1000/30; }
+    draw();
+    requestAnimationFrame(frame);
+  }
+  status('the artifact is landing — physics in wasm, drawing in JS');
+  requestAnimationFrame(frame);
+} catch (e) { status('failed: ' + e.message); console.error(e); }
+</script>
+</body>
+</html>

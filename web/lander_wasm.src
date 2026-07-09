@@ -1,0 +1,109 @@
+// machin-lander — web/lander_wasm.src
+// The browser build: the SAME src/lander.src physics compiled MFL -> C -> wasm.
+// A canvas host (web/index.html) polls per-lander state each frame and draws.
+// No physics or inference in JS. Build: web/build.sh -> docs/
+
+var g_nets = []Net{}
+var g_st = []Lander{}
+var g_thr = []float{}
+var g_seed = []int{}
+var g_soft = []int{}
+var g_crash = []int{}
+var g_settle = []int{}
+var g_booted = 0
+
+export func buf(n) (p) {
+	p = alloc(n + 1)
+}
+
+export func boot(p) (ok) {
+	src := ptr_str(p)
+	free(p)
+	champ := parse(src, Net{})
+	ok = 0
+	if champ.tinybrain != 1 {
+		return
+	}
+	tb_seed(7)
+	g_nets = []Net{}
+	g_st = []Lander{}
+	g_thr = []float{}
+	g_seed = []int{}
+	g_soft = []int{}
+	g_crash = []int{}
+	g_settle = []int{}
+	g_nets = append(g_nets, champ)
+	g := net_get_genome(champ)
+	k := 0
+	while k < 4 {
+		m := net_new(champ.topology, champ.activations, 100 + k)
+		net_set_genome(m, tb_genome_child(g, g, 0.22, 0.3))
+		g_nets = append(g_nets, m)
+		k = k + 1
+	}
+	i := 0
+	while i < 5 {
+		g_st = append(g_st, lander_spawn(9000 + i * 13))
+		g_thr = append(g_thr, 0.0)
+		g_seed = append(g_seed, 9000 + i * 13)
+		g_soft = append(g_soft, 0)
+		g_crash = append(g_crash, 0)
+		g_settle = append(g_settle, 0)
+		i = i + 1
+	}
+	g_booted = 1
+	ok = 1
+}
+
+export func tick() {
+	if g_booted == 0 {
+		return
+	}
+	i := 0
+	while i < 5 {
+		if g_st[i].alive == 1 {
+			out := net_forward(g_nets[i], lander_inputs(g_st[i]))
+			th := (out[0] + 1.0) / 2.0
+			g_thr[i] = th
+			g_st[i] = lander_step(g_st[i], th, out[1])
+			if g_st[i].alive != 1 {
+				g_thr[i] = 0.0
+			}
+		} else {
+			g_thr[i] = 0.0
+			if g_settle[i] == 0 {
+				sp := sqrt(g_st[i].vx * g_st[i].vx + g_st[i].vy * g_st[i].vy)
+				d := labs(g_st[i].px - l_padx())
+				if g_st[i].alive == 0 && d < l_padw() && sp < l_vsafe() && labs(g_st[i].ang) < l_angsafe() {
+					g_soft[i] = g_soft[i] + 1
+				} else {
+					g_crash[i] = g_crash[i] + 1
+				}
+			}
+			g_settle[i] = g_settle[i] + 1
+			if g_settle[i] > 55 {
+				g_seed[i] = g_seed[i] + 101
+				g_st[i] = lander_spawn(g_seed[i])
+				g_settle[i] = 0
+			}
+		}
+		i = i + 1
+	}
+}
+
+// ── state the host polls ──
+export func lx(i) (v) { v = g_st[i].px }
+export func ly(i) (v) { v = g_st[i].py }
+export func lvy(i) (v) { v = g_st[i].vy }
+export func lang(i) (v) { v = g_st[i].ang }
+export func lthr(i) (v) { v = g_thr[i] }
+export func lfuel(i) (v) { v = g_st[i].fuel }
+export func lalive(i) (v) { v = g_st[i].alive }
+export func lsoft(i) (v) { v = g_soft[i] }
+export func lcrash(i) (v) { v = g_crash[i] }
+
+// world geometry for the host's draw code
+export func w_padx() (v) { v = l_padx() }
+export func w_padw() (v) { v = l_padw() }
+export func w_starty() (v) { v = l_starty() }
+export func w_xbound() (v) { v = l_xbound() }
